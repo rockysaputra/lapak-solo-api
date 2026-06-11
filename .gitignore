@@ -1,0 +1,5 @@
+.env
+bin/
+uploads/
+.gstack/
+tmp/

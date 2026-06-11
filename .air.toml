@@ -1,0 +1,14 @@
+[build]
+  cmd = "go build -o ./bin/api ./cmd/api"
+  bin = "./bin/api"
+  full_bin = "./bin/api"
+  include_ext = ["go"]
+  exclude_dir = ["vendor", "bin"]
+  delay = 1000
+
+[log]
+  time = true
+
+[color]
+  build = "yellow"
+  runner = "green"
