@@ -83,15 +83,17 @@ func seedOrder(t *testing.T, tx *gorm.DB, tenantID, orderNumber, status string, 
 	return id
 }
 
-func seedLink(t *testing.T, tx *gorm.DB, tenantID, customerID, sourceOrderID string, createdAt time.Time, lastOpenedAt *time.Time) string {
+// humanOpenAt is the JS-beacon timestamp (reorder_links.first_human_open_at) —
+// the funnel's "clicked" signal. nil means previewed-but-no-human-tap.
+func seedLink(t *testing.T, tx *gorm.DB, tenantID, customerID, sourceOrderID string, createdAt time.Time, humanOpenAt *time.Time) string {
 	t.Helper()
 	var id string
 	if err := tx.Raw(`
 		INSERT INTO reorder_links (tenant_id, customer_id, source_order_id, token_hash,
-		                           expires_at, revoked, last_opened_at, created_at)
+		                           expires_at, revoked, first_human_open_at, created_at)
 		VALUES (?, ?, ?, ?, ?, false, ?, ?) RETURNING id::text`,
 		tenantID, customerID, sourceOrderID, fakeTokenHash(customerID),
-		createdAt.Add(60*24*time.Hour), lastOpenedAt, createdAt,
+		createdAt.Add(60*24*time.Hour), humanOpenAt, createdAt,
 	).Scan(&id).Error; err != nil {
 		t.Fatalf("seed link: %v", err)
 	}
@@ -115,14 +117,14 @@ func TestGetReorderFunnel(t *testing.T) {
 
 	now := time.Now()
 
-	// Link A: in-window, opened 2min after creation (human click), PAID order.
+	// Link A: in-window, human beacon fired (clicked), PAID order.
 	openedA := now.Add(2 * time.Minute)
 	linkA := seedLink(t, tx, tenantID, cA, source, now, &openedA)
 	seedOrder(t, tx, tenantID, "ORD-A", "PAID", &linkA)
 
-	// Link B: in-window, opened 5s after creation -> preview guard, NOT clicked.
-	openedB := now.Add(5 * time.Second)
-	seedLink(t, tx, tenantID, cB, source, now, &openedB)
+	// Link B: in-window, only a link-preview crawler fetch (no JS beacon) ->
+	// first_human_open_at NULL, NOT clicked.
+	seedLink(t, tx, tenantID, cB, source, now, nil)
 
 	// Link C: created 40 days ago (outside the 30d window) with a PAID order
 	// created today. Sent-cohort semantics: must not appear in ANY 30d number.
@@ -144,7 +146,7 @@ func TestGetReorderFunnel(t *testing.T) {
 		t.Errorf("CustomersNudged = %d, want 3", f.CustomersNudged)
 	}
 	if f.CustomersClicked != 1 {
-		t.Errorf("CustomersClicked = %d, want 1 (B fails the 60s preview guard)", f.CustomersClicked)
+		t.Errorf("CustomersClicked = %d, want 1 (B previewed but no human beacon)", f.CustomersClicked)
 	}
 	if f.OrdersConverted != 1 {
 		t.Errorf("OrdersConverted = %d, want 1 (C's order is outside the sent cohort)", f.OrdersConverted)

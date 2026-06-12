@@ -103,6 +103,10 @@ type ReorderLink struct {
 	UpdatedAt     time.Time
 }
 
+// FirstHumanOpenAt/HumanOpenCount are written only by MarkHumanOpen (the JS
+// beacon path), never by Resolve — kept off the struct above so a stray Save
+// can't clobber them.
+
 func (ReorderLink) TableName() string { return "reorder_links" }
 
 type orderItemRow struct {
@@ -271,6 +275,28 @@ func (s *Service) AttributeLink(tenantID, secret, token string) *string {
 		return nil
 	}
 	return &link.ID
+}
+
+// MarkHumanOpen records a real human open reported by the reorder page's
+// post-hydration JS beacon. WhatsApp/Telegram/FB link-preview crawlers fetch
+// the page HTML but never run JS, so they never reach here — this is the
+// reliable "clicked" signal the funnel reads, replacing the old time-threshold
+// guess. first_human_open_at is set once (COALESCE keeps the earliest);
+// human_open_count counts every beacon. Best-effort: any failure is swallowed,
+// it must never surface an error to a fire-and-forget beacon.
+func (s *Service) MarkHumanOpen(tenantID, secret, token string) {
+	now := time.Now()
+	p := VerifyToken(secret, token, now)
+	if p == nil || p.T != tenantID {
+		return
+	}
+	s.db.Exec(
+		`UPDATE reorder_links
+		 SET first_human_open_at = COALESCE(first_human_open_at, ?),
+		     human_open_count = human_open_count + 1
+		 WHERE tenant_id = ? AND token_hash = ? AND revoked = false AND expires_at > ?`,
+		now, tenantID, TokenHash(token), now,
+	)
 }
 
 func reconcile(items []orderItemRow, live map[string]liveProductRow) ReconcileResult {

@@ -249,3 +249,15 @@ func (h *Handler) GetReorderToken(c *fiber.Ctx) error {
 	}
 	return response.OK(c, fiber.Map{"ok": true, "result": result.Result})
 }
+
+// MarkReorderOpen handles POST /store/reorder/:token/open — the fire-and-forget
+// beacon the reorder page sends after it hydrates in a real browser. It records
+// a human open (see reorder.MarkHumanOpen) and always returns 204; the beacon
+// ignores the body, and a bad/expired token is a silent no-op by design.
+func (h *Handler) MarkReorderOpen(c *fiber.Ctx) error {
+	tenantID, secret, err := h.catalog.StorefrontGetTenantForReorder()
+	if err == nil {
+		h.reorders.MarkHumanOpen(tenantID, secret, c.Params("token"))
+	}
+	return c.SendStatus(fiber.StatusNoContent)
+}

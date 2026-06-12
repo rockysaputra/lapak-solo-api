@@ -75,11 +75,12 @@ type ReorderFunnel struct {
 // is derived from the buyer phone at checkout and need not equal the nudged
 // customer.
 //
-// "Clicked" requires last_opened_at >= created_at + 60s: WhatsApp link
-// previews fetch the reorder URL immediately when the seller pastes it, so a
-// last_opened_at within seconds of creation is likely a preview fetch, not a
-// human tap. This is a heuristic, to be validated empirically before the beta
-// gate is read.
+// "Clicked" requires first_human_open_at IS NOT NULL — set only by the reorder
+// page's post-hydration JS beacon (reorder.MarkHumanOpen). WhatsApp/Telegram/FB
+// link-preview crawlers fetch the page HTML but never run JS, so they never set
+// it. This replaced an earlier last_opened_at-vs-created_at time threshold,
+// which both false-negatived fast human taps and false-positived a preview
+// fetched >60s after the seller generated the link.
 //
 // Distinct-customer counts back the validation gate (20% click / 10% paid of
 // repeat buyers nudged). Empty data yields zeros, never an error.
@@ -98,7 +99,7 @@ func (s *Service) GetReorderFunnel(tenantID string, days int) (*ReorderFunnel, e
 		SELECT count(*)::int AS links_created,
 		       count(DISTINCT customer_id)::int AS customers_nudged,
 		       count(DISTINCT customer_id) FILTER (
-		         WHERE last_opened_at >= created_at + interval '60 seconds'
+		         WHERE first_human_open_at IS NOT NULL
 		       )::int AS customers_clicked
 		FROM reorder_links
 		WHERE tenant_id = ? AND created_at >= now() - make_interval(days => ?)

@@ -36,4 +36,5 @@ func registerStorefront(app *fiber.App, d Deps) {
 	g.Get("/orders/by-number/:orderNumber", h.GetOrderByNumber)
 	g.Get("/orders/:id/payment", h.GetOrderPayment)
 	g.Get("/reorder/:token", h.GetReorderToken)
+	g.Post("/reorder/:token/open", h.MarkReorderOpen)
 }
