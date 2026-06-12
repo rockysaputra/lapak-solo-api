@@ -321,49 +321,73 @@ type ReorderDueCustomer struct {
 	Phone        string     `json:"phone"`
 	LastOrderAt  time.Time  `json:"lastOrderAt"`
 	DaysSince    int        `json:"daysSince"`
+	CycleDays    int        `json:"cycleDays"` // effective repurchase cycle (shortest product cycle of last order, else fallback)
 	TotalOrders  int        `json:"totalOrders"`
 	LastNudgedAt *time.Time `json:"lastNudgedAt"` // most recent reorder_link, null = never nudged
 }
 
-// GetReorderDue lists customers whose latest PAID+ order is >= `days` old,
-// most-overdue first. This is the activation half of the reorder loop: the
-// seller works this list top-down, tapping each row to send a WhatsApp reorder
-// link (which is what the funnel then measures). lastNudgedAt is surfaced as a
-// soft signal — the seller decides whether to re-nudge; the list never hides a
-// recently-nudged customer.
+// GetReorderDue lists customers due for a reorder nudge, most-overdue first.
+// This is the activation half of the reorder loop: the seller works the list
+// top-down, tapping each row to send a WhatsApp reorder link (which the funnel
+// then measures). lastNudgedAt is surfaced as a soft signal — the seller
+// decides whether to re-nudge; the list never hides a recently-nudged customer.
+//
+// "Due" is per-product: each customer's effective cycle is the SHORTEST
+// reorder_cycle_days among the products in their latest fulfillable order (the
+// item that runs out first triggers the nudge). Products with no configured
+// cycle don't contribute; if none in the order has one, `days` is the flat
+// fallback. A customer is due when last_order_at + cycle has elapsed.
 func (s *Service) GetReorderDue(tenantID string, days int) ([]ReorderDueCustomer, error) {
 	if days <= 0 || days > 365 {
 		days = 30
 	}
 	rows := []ReorderDueCustomer{}
 	if err := s.db.Raw(`
-		SELECT c.id::text       AS customer_id,
-		       c.name           AS name,
-		       c.phone          AS phone,
-		       lo.last_order_at  AS last_order_at,
-		       (EXTRACT(EPOCH FROM (now() - lo.last_order_at)) / 86400)::int AS days_since,
-		       lo.total_orders   AS total_orders,
-		       rl.last_nudged_at AS last_nudged_at
-		FROM customers c
-		JOIN (
-			SELECT customer_id,
-			       max(created_at) AS last_order_at,
-			       count(*)::int   AS total_orders
+		WITH last_order AS (
+			SELECT DISTINCT ON (o.customer_id)
+			       o.customer_id, o.id AS order_id, o.created_at AS last_order_at
+			FROM orders o
+			WHERE o.tenant_id = ? AND o.customer_id IS NOT NULL
+			  AND o.status IN ('PAID','PACKING','SHIPPED','COMPLETED')
+			ORDER BY o.customer_id, o.created_at DESC
+		),
+		totals AS (
+			SELECT customer_id, count(*)::int AS total_orders
 			FROM orders
 			WHERE tenant_id = ? AND customer_id IS NOT NULL
 			  AND status IN ('PAID','PACKING','SHIPPED','COMPLETED')
 			GROUP BY customer_id
-		) lo ON lo.customer_id = c.id
-		LEFT JOIN (
+		),
+		cycle AS (
+			SELECT lo.customer_id, lo.last_order_at,
+			       COALESCE(MIN(p.reorder_cycle_days), ?)::int AS cycle_days
+			FROM last_order lo
+			LEFT JOIN order_items oi ON oi.order_id = lo.order_id
+			LEFT JOIN products p ON p.id = oi.product_id
+			GROUP BY lo.customer_id, lo.last_order_at
+		),
+		nudge AS (
 			SELECT customer_id, max(created_at) AS last_nudged_at
 			FROM reorder_links WHERE tenant_id = ?
 			GROUP BY customer_id
-		) rl ON rl.customer_id = c.id
+		)
+		SELECT c.id::text       AS customer_id,
+		       c.name           AS name,
+		       c.phone          AS phone,
+		       cy.last_order_at  AS last_order_at,
+		       (EXTRACT(EPOCH FROM (now() - cy.last_order_at)) / 86400)::int AS days_since,
+		       cy.cycle_days     AS cycle_days,
+		       t.total_orders    AS total_orders,
+		       n.last_nudged_at  AS last_nudged_at
+		FROM customers c
+		JOIN cycle cy  ON cy.customer_id = c.id
+		JOIN totals t  ON t.customer_id = c.id
+		LEFT JOIN nudge n ON n.customer_id = c.id
 		WHERE c.tenant_id = ?
-		  AND lo.last_order_at <= now() - make_interval(days => ?)
-		ORDER BY lo.last_order_at ASC
+		  AND cy.last_order_at <= now() - make_interval(days => cy.cycle_days)
+		ORDER BY (now() - cy.last_order_at) - make_interval(days => cy.cycle_days) DESC
 		LIMIT 200
-	`, tenantID, tenantID, tenantID, days).Scan(&rows).Error; err != nil {
+	`, tenantID, tenantID, days, tenantID, tenantID).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	return rows, nil

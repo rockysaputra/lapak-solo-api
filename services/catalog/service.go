@@ -69,6 +69,7 @@ type ProductRow struct {
 	Category    *string   `gorm:"column:category"    json:"category"`
 	Tag         *string   `gorm:"column:tag"         json:"tag"`
 	SoldCount   int       `gorm:"column:sold_count"  json:"soldCount"`
+	ReorderCycleDays *int  `gorm:"column:reorder_cycle_days" json:"reorderCycleDays"`
 	CreatedAt   time.Time `gorm:"column:created_at"  json:"createdAt"`
 	UpdatedAt   time.Time `gorm:"column:updated_at"  json:"updatedAt"`
 }
@@ -103,6 +104,7 @@ type CreateProductInput struct {
 	Status      string  `json:"status"`
 	Category    *string `json:"category"`
 	Tag         *string `json:"tag"`
+	ReorderCycleDays *int `json:"reorderCycleDays"`
 }
 
 type UpdateProductInput struct {
@@ -114,6 +116,10 @@ type UpdateProductInput struct {
 	Status      *string `json:"status"`
 	Category    *string `json:"category"`
 	Tag         *string `json:"tag"`
+	// nil here means "leave unchanged"; the full product form always submits the
+	// field (null when empty), and UpdateProduct writes it unconditionally so an
+	// emptied field clears to NULL.
+	ReorderCycleDays *int `json:"reorderCycleDays"`
 }
 
 type CreateVariantInput struct {
@@ -365,6 +371,7 @@ func (s *Service) CreateProduct(tenantID string, input CreateProductInput) (*Pro
 		Status:      status,
 		Category:    input.Category,
 		Tag:         input.Tag,
+		ReorderCycleDays: input.ReorderCycleDays,
 		SoldCount:   0,
 		CreatedAt:   now,
 		UpdatedAt:   now,
@@ -406,6 +413,9 @@ func (s *Service) UpdateProduct(tenantID, id string, input UpdateProductInput) (
 	if input.Tag != nil {
 		updates["tag"] = *input.Tag
 	}
+	// Written unconditionally (the product form always submits it): a nil pointer
+	// clears reorder_cycle_days to NULL via GORM's map-based update.
+	updates["reorder_cycle_days"] = input.ReorderCycleDays
 
 	if err := s.db.Model(&ProductRow{}).
 		Where("tenant_id = ? AND id = ?", tenantID, id).
