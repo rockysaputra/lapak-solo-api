@@ -64,6 +64,23 @@ type ReorderFunnel struct {
 }
 
 // GetReorderFunnel aggregates the reorder funnel over the last `days` days.
+//
+// SENT-COHORT semantics: every metric is keyed to the reorder link's creation
+// window and the link's own customer. The orders leg joins through
+// orders.reorder_link_id and windows on reorder_links.created_at — NOT
+// orders.created_at — because token TTL (60d) outlives the default window
+// (30d): a link sent before the window converting inside it would otherwise
+// add a paid numerator without its nudged denominator (paidRatePct > 100%).
+// customersPaid counts the LINK's customer_id, not orders.customer_id, which
+// is derived from the buyer phone at checkout and need not equal the nudged
+// customer.
+//
+// "Clicked" requires last_opened_at >= created_at + 60s: WhatsApp link
+// previews fetch the reorder URL immediately when the seller pastes it, so a
+// last_opened_at within seconds of creation is likely a preview fetch, not a
+// human tap. This is a heuristic, to be validated empirically before the beta
+// gate is read.
+//
 // Distinct-customer counts back the validation gate (20% click / 10% paid of
 // repeat buyers nudged). Empty data yields zeros, never an error.
 func (s *Service) GetReorderFunnel(tenantID string, days int) (*ReorderFunnel, error) {
@@ -80,7 +97,9 @@ func (s *Service) GetReorderFunnel(tenantID string, days int) (*ReorderFunnel, e
 	if err := s.db.Raw(`
 		SELECT count(*)::int AS links_created,
 		       count(DISTINCT customer_id)::int AS customers_nudged,
-		       count(DISTINCT customer_id) FILTER (WHERE last_opened_at IS NOT NULL)::int AS customers_clicked
+		       count(DISTINCT customer_id) FILTER (
+		         WHERE last_opened_at >= created_at + interval '60 seconds'
+		       )::int AS customers_clicked
 		FROM reorder_links
 		WHERE tenant_id = ? AND created_at >= now() - make_interval(days => ?)
 	`, tenantID, days).Scan(&links).Error; err != nil {
@@ -95,12 +114,13 @@ func (s *Service) GetReorderFunnel(tenantID string, days int) (*ReorderFunnel, e
 	var ords orderRow
 	if err := s.db.Raw(`
 		SELECT count(*)::int AS orders_converted,
-		       count(*) FILTER (WHERE status IN ('PAID','PACKING','SHIPPED','COMPLETED'))::int AS orders_paid,
-		       count(DISTINCT customer_id) FILTER (WHERE status IN ('PAID','PACKING','SHIPPED','COMPLETED'))::int AS customers_paid
-		FROM orders
-		WHERE tenant_id = ? AND reorder_link_id IS NOT NULL
-		  AND created_at >= now() - make_interval(days => ?)
-	`, tenantID, days).Scan(&ords).Error; err != nil {
+		       count(*) FILTER (WHERE o.status IN ('PAID','PACKING','SHIPPED','COMPLETED'))::int AS orders_paid,
+		       count(DISTINCT rl.customer_id) FILTER (WHERE o.status IN ('PAID','PACKING','SHIPPED','COMPLETED'))::int AS customers_paid
+		FROM orders o
+		JOIN reorder_links rl ON rl.id = o.reorder_link_id
+		WHERE o.tenant_id = ? AND rl.tenant_id = ?
+		  AND rl.created_at >= now() - make_interval(days => ?)
+	`, tenantID, tenantID, days).Scan(&ords).Error; err != nil {
 		return nil, err
 	}
 
