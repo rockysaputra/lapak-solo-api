@@ -166,6 +166,7 @@ type TenantProfile struct {
 	FlatShippingCost int64            `json:"flatShippingCost"`
 	PaymentMethodsEnabled string      `json:"paymentMethodsEnabled"`
 	QrisImageURL     *string          `json:"qrisImageUrl"`
+	ReorderDiscountPct int            `json:"reorderDiscountPct"`
 	OwnerName        *string          `json:"ownerName"`
 	CreatedAt        time.Time        `json:"createdAt"`
 	DefaultBank      *DefaultBankInfo `json:"defaultBank"`
@@ -676,6 +677,7 @@ func (s *Service) GetStore() (*StoreInfo, error) {
 		FlatShippingCost: tenant.FlatShippingCost,
 		PaymentMethodsEnabled: tenant.PaymentMethodsEnabled,
 		QrisImageURL:     tenant.QrisImageURL,
+		ReorderDiscountPct: tenant.ReorderDiscountPct,
 		OwnerName:        ownerName,
 		CreatedAt:        tenant.CreatedAt,
 		DefaultBank:      defaultBank,

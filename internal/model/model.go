@@ -37,6 +37,7 @@ type Tenant struct {
 	PaymentMethodsEnabled string   `gorm:"column:payment_methods_enabled;not null" json:"paymentMethodsEnabled"`
 	QrisImageURL         *string   `gorm:"column:qris_image_url" json:"qrisImageUrl"`
 	ReorderSigningSecret string    `gorm:"column:reorder_signing_secret;not null" json:"-"`
+	ReorderDiscountPct   int       `gorm:"column:reorder_discount_pct;not null" json:"reorderDiscountPct"`
 	CreatedAt            time.Time `json:"createdAt"`
 	UpdatedAt            time.Time `json:"updatedAt"`
 }

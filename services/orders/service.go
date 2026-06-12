@@ -56,6 +56,7 @@ type Order struct {
 	BuyerPostalCode string     `gorm:"column:buyer_postal_code" json:"buyerPostalCode"`
 	SubtotalAmount  int64      `gorm:"column:subtotal_amount" json:"subtotalAmount"`
 	ShippingCost    int64      `gorm:"column:shipping_cost" json:"shippingCost"`
+	DiscountAmount  int64      `gorm:"column:discount_amount" json:"discountAmount"`
 	CourierName     *string    `gorm:"column:courier_name" json:"courierName"`
 	CourierService  *string    `gorm:"column:courier_service" json:"courierService"`
 	TrackingNumber  *string    `gorm:"column:tracking_number" json:"trackingNumber"`
@@ -378,7 +379,21 @@ func (s *Service) Checkout(tenantID string, cart []CartLine, buyer BuyerInfo, sh
 	for _, l := range lines {
 		subtotal += l.TotalPrice
 	}
-	total := subtotal + shippingCost
+
+	// Reorder incentive: when this checkout is attributed to a reorder link,
+	// apply the tenant's returning-buyer discount to the subtotal (not shipping).
+	var discount int64
+	if reorderLinkID != nil {
+		var pct int
+		s.db.Raw("SELECT reorder_discount_pct FROM tenants WHERE id = ? LIMIT 1", tenantID).Scan(&pct)
+		if pct > 100 {
+			pct = 100
+		}
+		if pct > 0 {
+			discount = subtotal * int64(pct) / 100
+		}
+	}
+	total := subtotal - discount + shippingCost
 
 	now := time.Now().UTC()
 	orderNumber := generateOrderNumber(now)
@@ -429,14 +444,14 @@ func (s *Service) Checkout(tenantID string, cart []CartLine, buyer BuyerInfo, sh
 			  (id, tenant_id, customer_id, order_number, buyer_name, buyer_phone,
 			   buyer_address, buyer_city, buyer_province, buyer_postal_code,
 			   courier_name, courier_service,
-			   subtotal_amount, shipping_cost, total_amount, status, reorder_link_id)
+			   subtotal_amount, shipping_cost, discount_amount, total_amount, status, reorder_link_id)
 			VALUES
-			  (gen_random_uuid(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_PAYMENT', ?)
+			  (gen_random_uuid(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_PAYMENT', ?)
 			RETURNING id, order_number
 		`, tenantID, custID, orderNumber, buyer.Name, buyer.Phone,
 			addrVal, cityVal, provinceVal, postalVal,
 			courierNameArg, courierServiceArg,
-			subtotal, shippingCost, total, reorderLinkID).
+			subtotal, shippingCost, discount, total, reorderLinkID).
 			Scan(&created).Error; err != nil {
 			return fmt.Errorf("insert order: %w", err)
 		}

@@ -171,10 +171,11 @@ func (h *Handler) Update(c *fiber.Ctx) error {
 
 // storeBody is the PATCH /settings/store payload (mirrors the TS storeSchema).
 type storeBody struct {
-	StoreName      *string `json:"storeName"`
-	LogoURL        *string `json:"logoUrl"`
-	WhatsappNumber *string `json:"whatsappNumber"`
-	InstagramURL   *string `json:"instagramUrl"`
+	StoreName          *string `json:"storeName"`
+	LogoURL            *string `json:"logoUrl"`
+	WhatsappNumber     *string `json:"whatsappNumber"`
+	InstagramURL       *string `json:"instagramUrl"`
+	ReorderDiscountPct *int    `json:"reorderDiscountPct"`
 }
 
 // shippingBody is the PATCH /settings/shipping payload.
@@ -220,6 +221,18 @@ func (h *Handler) UpdateStore(c *fiber.Ctx) error {
 		"whatsapp_number": emptyToNil(body.WhatsappNumber),
 		"instagram_url":   emptyToNil(body.InstagramURL),
 		"updated_at":      time.Now(),
+	}
+	// Reorder incentive %, clamped to 0..100. Only updated when present so the
+	// field is optional in the PATCH body.
+	if body.ReorderDiscountPct != nil {
+		pct := *body.ReorderDiscountPct
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		updates["reorder_discount_pct"] = pct
 	}
 	if err := h.svc.DB().Model(&model.Tenant{}).
 		Where("id = ?", user.TenantID).
