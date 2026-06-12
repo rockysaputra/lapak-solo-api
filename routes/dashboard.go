@@ -16,4 +16,5 @@ func registerDashboard(app *fiber.App, d Deps, authMW fiber.Handler) {
 	g.Get("/stats", h.Stats)
 	g.Get("/analytics", h.Analytics)
 	g.Get("/reorder-funnel", h.ReorderFunnel)
+	g.Get("/reorder-due", h.ReorderDue)
 }

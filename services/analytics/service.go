@@ -1,6 +1,8 @@
 package analytics
 
 import (
+	"time"
+
 	"gorm.io/gorm"
 )
 
@@ -309,4 +311,60 @@ func (s *Service) GetAnalytics(tenantID string) (*Analytics, error) {
 		PeakHour:        peakHour,
 		TopProducts:     topProducts,
 	}, nil
+}
+
+// ReorderDueCustomer is one row of the "pelanggan due reorder" worklist: a
+// customer whose latest fulfillable order is old enough to be worth nudging.
+type ReorderDueCustomer struct {
+	CustomerID   string     `json:"customerId"`
+	Name         string     `json:"name"`
+	Phone        string     `json:"phone"`
+	LastOrderAt  time.Time  `json:"lastOrderAt"`
+	DaysSince    int        `json:"daysSince"`
+	TotalOrders  int        `json:"totalOrders"`
+	LastNudgedAt *time.Time `json:"lastNudgedAt"` // most recent reorder_link, null = never nudged
+}
+
+// GetReorderDue lists customers whose latest PAID+ order is >= `days` old,
+// most-overdue first. This is the activation half of the reorder loop: the
+// seller works this list top-down, tapping each row to send a WhatsApp reorder
+// link (which is what the funnel then measures). lastNudgedAt is surfaced as a
+// soft signal — the seller decides whether to re-nudge; the list never hides a
+// recently-nudged customer.
+func (s *Service) GetReorderDue(tenantID string, days int) ([]ReorderDueCustomer, error) {
+	if days <= 0 || days > 365 {
+		days = 30
+	}
+	rows := []ReorderDueCustomer{}
+	if err := s.db.Raw(`
+		SELECT c.id::text       AS customer_id,
+		       c.name           AS name,
+		       c.phone          AS phone,
+		       lo.last_order_at  AS last_order_at,
+		       (EXTRACT(EPOCH FROM (now() - lo.last_order_at)) / 86400)::int AS days_since,
+		       lo.total_orders   AS total_orders,
+		       rl.last_nudged_at AS last_nudged_at
+		FROM customers c
+		JOIN (
+			SELECT customer_id,
+			       max(created_at) AS last_order_at,
+			       count(*)::int   AS total_orders
+			FROM orders
+			WHERE tenant_id = ? AND customer_id IS NOT NULL
+			  AND status IN ('PAID','PACKING','SHIPPED','COMPLETED')
+			GROUP BY customer_id
+		) lo ON lo.customer_id = c.id
+		LEFT JOIN (
+			SELECT customer_id, max(created_at) AS last_nudged_at
+			FROM reorder_links WHERE tenant_id = ?
+			GROUP BY customer_id
+		) rl ON rl.customer_id = c.id
+		WHERE c.tenant_id = ?
+		  AND lo.last_order_at <= now() - make_interval(days => ?)
+		ORDER BY lo.last_order_at ASC
+		LIMIT 200
+	`, tenantID, tenantID, tenantID, days).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
 }

@@ -45,3 +45,15 @@ func (h *Handler) ReorderFunnel(c *fiber.Ctx) error {
 	}
 	return response.OK(c, fiber.Map{"funnel": funnel})
 }
+
+// ReorderDue handles GET /dashboard/reorder-due?days=30 — the worklist of
+// customers overdue for a reorder nudge.
+func (h *Handler) ReorderDue(c *fiber.Ctx) error {
+	user := c.Locals("user").(*model.SessionUser)
+	days, _ := strconv.Atoi(c.Query("days", "30"))
+	customers, err := h.svc.GetReorderDue(user.TenantID, days)
+	if err != nil {
+		return response.Error(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+	}
+	return response.OK(c, fiber.Map{"customers": customers})
+}
