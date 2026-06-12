@@ -241,12 +241,36 @@ func (s *Service) Resolve(tenantID, reorderSecret, token string) ResolvedReorder
 
 	result := reconcile(items, liveByID)
 
-	// Update last_opened_at (best-effort).
+	// Update last_opened_at + open_count (best-effort).
 	s.db.Table("reorder_links").
 		Where("id = ?", link.ID).
-		Update("last_opened_at", now)
+		Updates(map[string]any{
+			"last_opened_at": now,
+			"open_count":     gorm.Expr("open_count + 1"),
+		})
 
 	return ResolvedReorder{OK: true, Result: &result}
+}
+
+// AttributeLink returns the reorder_links.id for a valid, unexpired, unrevoked
+// token belonging to tenantID, else nil. Attribution must never block a
+// checkout, so this returns nil on every failure instead of an error.
+func (s *Service) AttributeLink(tenantID, secret, token string) *string {
+	now := time.Now()
+	p := VerifyToken(secret, token, now)
+	if p == nil || p.T != tenantID {
+		return nil
+	}
+	var link ReorderLink
+	if err := s.db.Table("reorder_links").
+		Where("tenant_id = ? AND token_hash = ?", tenantID, TokenHash(token)).
+		First(&link).Error; err != nil {
+		return nil
+	}
+	if link.Revoked || link.ExpiresAt.Before(now) {
+		return nil
+	}
+	return &link.ID
 }
 
 func reconcile(items []orderItemRow, live map[string]liveProductRow) ReconcileResult {

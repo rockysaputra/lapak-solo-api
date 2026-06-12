@@ -109,6 +109,7 @@ func (h *Handler) Checkout(c *fiber.Ctx) error {
 		PaymentMethod  string               `json:"paymentMethod"`
 		CourierName    string               `json:"courierName"`
 		CourierService string               `json:"courierService"`
+		ReorderToken   string               `json:"reorderToken"`
 	}
 	if err := c.BodyParser(&body); err != nil {
 		return response.Error(c, fiber.StatusBadRequest, "bad_request", err.Error())
@@ -162,10 +163,20 @@ func (h *Handler) Checkout(c *fiber.Ctx) error {
 		}
 	}
 
+	// Reorder attribution (best-effort): a valid token stamps the order with
+	// its reorder link id. Any failure silently degrades to no attribution —
+	// it must never block the checkout.
+	var reorderLinkID *string
+	if body.ReorderToken != "" {
+		if _, secret, err := h.catalog.StorefrontGetTenantForReorder(); err == nil {
+			reorderLinkID = h.reorders.AttributeLink(tenantID, secret, body.ReorderToken)
+		}
+	}
+
 	// Manual methods (transfer / static QRIS) create a PENDING payment with no
 	// gateway invoice; the seller approves an uploaded proof. The mock provider
 	// only matters for the auto/gateway path.
-	result, err := h.orders.Checkout(tenantID, body.Cart, body.Buyer, body.ShippingCost, method, body.CourierName, body.CourierService, ordersSvc.MockInvoiceProvider{})
+	result, err := h.orders.Checkout(tenantID, body.Cart, body.Buyer, body.ShippingCost, method, body.CourierName, body.CourierService, reorderLinkID, ordersSvc.MockInvoiceProvider{})
 	if err != nil {
 		return response.Error(c, fiber.StatusBadRequest, "checkout_error", err.Error())
 	}

@@ -297,7 +297,7 @@ func generateOrderNumber(t time.Time) string {
 }
 
 // Checkout creates an order from a cart. Prices read server-side — never trust client amounts.
-func (s *Service) Checkout(tenantID string, cart []CartLine, buyer BuyerInfo, shippingCost int64, paymentMethod, courierName, courierService string, provider InvoiceCreator) (*CheckoutResult, error) {
+func (s *Service) Checkout(tenantID string, cart []CartLine, buyer BuyerInfo, shippingCost int64, paymentMethod, courierName, courierService string, reorderLinkID *string, provider InvoiceCreator) (*CheckoutResult, error) {
 	if len(cart) == 0 {
 		return nil, errors.New("keranjang kosong")
 	}
@@ -429,14 +429,14 @@ func (s *Service) Checkout(tenantID string, cart []CartLine, buyer BuyerInfo, sh
 			  (id, tenant_id, customer_id, order_number, buyer_name, buyer_phone,
 			   buyer_address, buyer_city, buyer_province, buyer_postal_code,
 			   courier_name, courier_service,
-			   subtotal_amount, shipping_cost, total_amount, status)
+			   subtotal_amount, shipping_cost, total_amount, status, reorder_link_id)
 			VALUES
-			  (gen_random_uuid(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_PAYMENT')
+			  (gen_random_uuid(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_PAYMENT', ?)
 			RETURNING id, order_number
 		`, tenantID, custID, orderNumber, buyer.Name, buyer.Phone,
 			addrVal, cityVal, provinceVal, postalVal,
 			courierNameArg, courierServiceArg,
-			subtotal, shippingCost, total).
+			subtotal, shippingCost, total, reorderLinkID).
 			Scan(&created).Error; err != nil {
 			return fmt.Errorf("insert order: %w", err)
 		}
