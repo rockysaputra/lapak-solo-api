@@ -1,6 +1,8 @@
 package dashboard
 
 import (
+	"strconv"
+
 	"github.com/gofiber/fiber/v2"
 	"lapak-solo/api-go/internal/model"
 	"lapak-solo/api-go/internal/response"
@@ -31,4 +33,15 @@ func (h *Handler) Analytics(c *fiber.Ctx) error {
 		return response.Error(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
 	}
 	return response.OK(c, fiber.Map{"analytics": analytics})
+}
+
+// ReorderFunnel handles GET /dashboard/reorder-funnel?days=30.
+func (h *Handler) ReorderFunnel(c *fiber.Ctx) error {
+	user := c.Locals("user").(*model.SessionUser)
+	days, _ := strconv.Atoi(c.Query("days", "30"))
+	funnel, err := h.svc.GetReorderFunnel(user.TenantID, days)
+	if err != nil {
+		return response.Error(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+	}
+	return response.OK(c, fiber.Map{"funnel": funnel})
 }

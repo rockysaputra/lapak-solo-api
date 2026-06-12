@@ -49,6 +49,77 @@ type Analytics struct {
 	TopProducts     []TopProduct `json:"topProducts"`
 }
 
+// ReorderFunnel is the gate-metric readout: distinct-customer basis, because
+// the validation gate is defined as "% of repeat buyers", not per-link.
+type ReorderFunnel struct {
+	Days             int     `json:"days"`
+	LinksCreated     int     `json:"linksCreated"`
+	CustomersNudged  int     `json:"customersNudged"`
+	CustomersClicked int     `json:"customersClicked"`
+	OrdersConverted  int     `json:"ordersConverted"`
+	OrdersPaid       int     `json:"ordersPaid"`
+	CustomersPaid    int     `json:"customersPaid"`
+	ClickRatePct     float64 `json:"clickRatePct"`
+	PaidRatePct      float64 `json:"paidRatePct"`
+}
+
+// GetReorderFunnel aggregates the reorder funnel over the last `days` days.
+// Distinct-customer counts back the validation gate (20% click / 10% paid of
+// repeat buyers nudged). Empty data yields zeros, never an error.
+func (s *Service) GetReorderFunnel(tenantID string, days int) (*ReorderFunnel, error) {
+	if days <= 0 || days > 365 {
+		days = 30
+	}
+
+	type linkRow struct {
+		LinksCreated     int
+		CustomersNudged  int
+		CustomersClicked int
+	}
+	var links linkRow
+	if err := s.db.Raw(`
+		SELECT count(*)::int AS links_created,
+		       count(DISTINCT customer_id)::int AS customers_nudged,
+		       count(DISTINCT customer_id) FILTER (WHERE last_opened_at IS NOT NULL)::int AS customers_clicked
+		FROM reorder_links
+		WHERE tenant_id = ? AND created_at >= now() - make_interval(days => ?)
+	`, tenantID, days).Scan(&links).Error; err != nil {
+		return nil, err
+	}
+
+	type orderRow struct {
+		OrdersConverted int
+		OrdersPaid      int
+		CustomersPaid   int
+	}
+	var ords orderRow
+	if err := s.db.Raw(`
+		SELECT count(*)::int AS orders_converted,
+		       count(*) FILTER (WHERE status IN ('PAID','PACKING','SHIPPED','COMPLETED'))::int AS orders_paid,
+		       count(DISTINCT customer_id) FILTER (WHERE status IN ('PAID','PACKING','SHIPPED','COMPLETED'))::int AS customers_paid
+		FROM orders
+		WHERE tenant_id = ? AND reorder_link_id IS NOT NULL
+		  AND created_at >= now() - make_interval(days => ?)
+	`, tenantID, days).Scan(&ords).Error; err != nil {
+		return nil, err
+	}
+
+	f := &ReorderFunnel{
+		Days:             days,
+		LinksCreated:     links.LinksCreated,
+		CustomersNudged:  links.CustomersNudged,
+		CustomersClicked: links.CustomersClicked,
+		OrdersConverted:  ords.OrdersConverted,
+		OrdersPaid:       ords.OrdersPaid,
+		CustomersPaid:    ords.CustomersPaid,
+	}
+	if f.CustomersNudged > 0 {
+		f.ClickRatePct = 100 * float64(f.CustomersClicked) / float64(f.CustomersNudged)
+		f.PaidRatePct = 100 * float64(f.CustomersPaid) / float64(f.CustomersNudged)
+	}
+	return f, nil
+}
+
 // GetStats runs 4 queries and returns dashboard stats.
 func (s *Service) GetStats(tenantID string) (*Stats, error) {
 	var productCount int
