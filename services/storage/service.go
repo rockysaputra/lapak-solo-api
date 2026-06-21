@@ -9,9 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"lapak-solo/api-go/internal/config"
+	"lapak-solo/api-go/internal/signurl"
 )
+
+// proofURLTTL bounds how long a signed payment-proof link stays valid.
+const proofURLTTL = 15 * time.Minute
 
 type Service struct {
 	cfg *config.Config
@@ -33,4 +38,11 @@ func (s *Service) Save(key string, data []byte) (string, error) {
 		return "", fmt.Errorf("write: %w", err)
 	}
 	return fmt.Sprintf("%s/uploads/%s", strings.TrimRight(s.cfg.PublicBaseURL, "/"), key), nil
+}
+
+// SignProofURL takes a stored payment-proof URL and returns a short-lived signed
+// version (?exp&sig). Proof files are served by an authed/signed guard, not the
+// public static mount — bare proof URLs 403. No-op for non-proof URLs.
+func (s *Service) SignProofURL(rawURL string) string {
+	return signurl.Append(s.cfg.JWTSecret, rawURL, proofURLTTL)
 }

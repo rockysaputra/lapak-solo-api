@@ -27,6 +27,11 @@ var allPermissionKeys = []string{
 	"bank.manage",
 }
 
+// dummyPasswordHash equalizes login timing: when the email is unknown we still
+// run one scrypt verify against this fixed hash so the response latency does not
+// reveal whether the account exists.
+var dummyPasswordHash, _ = auth.HashPassword("timing-equalizer-not-a-real-credential")
+
 type Service struct {
 	db  *gorm.DB
 	cfg *config.Config
@@ -51,6 +56,9 @@ func (s *Service) Login(email, password string) (accessToken, refreshToken strin
 		return "", "", nil, res.Error
 	}
 	if row.ID == "" || row.PasswordHash == "" {
+		// Run a throwaway verify so unknown-email responses cost the same as a
+		// wrong-password response (no user enumeration via timing).
+		_, _ = auth.VerifyPassword(password, dummyPasswordHash)
 		return "", "", nil, errors.New("invalid credentials")
 	}
 

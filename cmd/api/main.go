@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/gofiber/fiber/v2"
@@ -13,6 +15,7 @@ import (
 	"github.com/gofiber/fiber/v2/middleware/recover"
 	"lapak-solo/api-go/internal/config"
 	"lapak-solo/api-go/internal/db"
+	"lapak-solo/api-go/internal/signurl"
 	"lapak-solo/api-go/routes"
 )
 
@@ -42,7 +45,22 @@ func main() {
 		AllowMethods:     "GET, POST, PUT, PATCH, DELETE, OPTIONS",
 	}))
 
-	// Serve locally-stored uploads (payment proofs, etc.).
+	// Payment proofs are PRIVATE (buyer PII). They are NOT served by the public
+	// static mount below — this guarded route intercepts /uploads/proofs/* first
+	// and requires a valid short-lived signature (see internal/signurl). Bare or
+	// expired links get 403. Registered before app.Static so it wins the match.
+	app.Get("/uploads/proofs/:file", func(c *fiber.Ctx) error {
+		file := c.Params("file")
+		if strings.Contains(file, "..") || strings.ContainsAny(file, "/\\") {
+			return fiber.NewError(fiber.StatusBadRequest, "bad path")
+		}
+		if !signurl.Verify(cfg.JWTSecret, file, c.Query("exp"), c.Query("sig")) {
+			return fiber.NewError(fiber.StatusForbidden, "invalid or expired link")
+		}
+		return c.SendFile(filepath.Join(cfg.UploadDir, "proofs", file))
+	})
+
+	// Serve other locally-stored uploads (product images, carousel, qris, logos).
 	app.Static("/uploads", cfg.UploadDir)
 
 	routes.Register(app, routes.Deps{DB: database, Config: cfg})

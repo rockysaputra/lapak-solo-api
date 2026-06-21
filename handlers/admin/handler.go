@@ -368,11 +368,15 @@ func (h *Handler) CreateTenant(c *fiber.Ctx) error {
 	}
 	t := created[0]
 
-	// Provision owner if name+email present (random password — no invite email yet).
+	// Provision owner if name+email present. No invite email yet, so return the
+	// plain temp password once so the admin can hand it to the seller. nil when
+	// no owner is provisioned.
+	var tempPassword *string
 	if ownerEmail != "" && body.OwnerName != nil && strings.TrimSpace(*body.OwnerName) != "" {
 		var roleID *string
 		db.Raw("SELECT id FROM roles WHERE slug = ? LIMIT 1", "SELLER_OWNER").Scan(&roleID)
-		pw, err := auth.HashPassword(randomHex(12))
+		plain := randomHex(8)
+		pw, err := auth.HashPassword(plain)
 		if err != nil {
 			return response.Error(c, fiber.StatusInternalServerError, "internal", err.Error())
 		}
@@ -383,9 +387,14 @@ func (h *Handler) CreateTenant(c *fiber.Ctx) error {
 		).Error; err != nil {
 			return response.Error(c, fiber.StatusInternalServerError, "db_error", err.Error())
 		}
+		tempPassword = &plain
 	}
 
-	return response.Created(c, fiber.Map{"tenant": t})
+	return response.Created(c, fiber.Map{"tenant": fiber.Map{
+		"id":           t.ID,
+		"slug":         t.Slug,
+		"tempPassword": tempPassword,
+	}})
 }
 
 // SetTenantStatus patches a tenant's status.

@@ -10,7 +10,7 @@ import (
 
 func registerOrders(app *fiber.App, d Deps, authMW fiber.Handler) {
 	svc := ordersSvc.NewService(d.DB)
-	h := ordersh.NewHandler(svc)
+	h := ordersh.NewHandler(svc, d.Config.JWTSecret)
 
 	g := app.Group("/orders", authMW, mw.RBAC(permissions.OrdersManage))
 	g.Get("/", h.List)

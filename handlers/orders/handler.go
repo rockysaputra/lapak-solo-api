@@ -9,15 +9,19 @@ import (
 	"gorm.io/gorm"
 	"lapak-solo/api-go/internal/model"
 	"lapak-solo/api-go/internal/response"
+	"lapak-solo/api-go/internal/signurl"
 	ordersSvc "lapak-solo/api-go/services/orders"
 )
 
+const proofURLTTL = 15 * time.Minute
+
 type Handler struct {
-	svc *ordersSvc.Service
+	svc    *ordersSvc.Service
+	secret string // signs short-lived payment-proof URLs
 }
 
-func NewHandler(s *ordersSvc.Service) *Handler {
-	return &Handler{svc: s}
+func NewHandler(s *ordersSvc.Service, secret string) *Handler {
+	return &Handler{svc: s, secret: secret}
 }
 
 func tenantID(c *fiber.Ctx) string {
@@ -59,6 +63,12 @@ func (h *Handler) Get(c *fiber.Ctx) error {
 			return response.Error(c, fiber.StatusNotFound, "NOT_FOUND", "order not found")
 		}
 		return response.Error(c, fiber.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+	}
+	// Proof images aren't on the public static mount — hand the seller a
+	// short-lived signed link instead of the bare path.
+	if order.Payment != nil && order.Payment.ProofURL != nil {
+		signed := signurl.Append(h.secret, *order.Payment.ProofURL, proofURLTTL)
+		order.Payment.ProofURL = &signed
 	}
 	return response.OK(c, order)
 }

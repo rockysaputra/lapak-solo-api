@@ -25,15 +25,16 @@ func tenantID(c *fiber.Ctx) string {
 	return u.TenantID
 }
 
-// List handles GET /categories.
+// List handles GET /categories — returns { categories, totalProducts } with a
+// per-category product count, matching the FE Etalase sidebar contract.
 func (h *Handler) List(c *fiber.Ctx) error {
 	tid := tenantID(c)
 
-	cats, err := h.svc.ListCategories(tid)
+	cats, total, err := h.svc.ListCategoriesWithCounts(tid)
 	if err != nil {
 		return response.Error(c, fiber.StatusInternalServerError, "internal_error", err.Error())
 	}
-	return response.OK(c, cats)
+	return response.OK(c, fiber.Map{"categories": cats, "totalProducts": total})
 }
 
 // Create handles POST /categories.
@@ -52,7 +53,12 @@ func (h *Handler) Create(c *fiber.Ctx) error {
 	if err != nil {
 		return response.Error(c, fiber.StatusInternalServerError, "internal_error", err.Error())
 	}
-	return response.Created(c, cat)
+	return response.Created(c, fiber.Map{"category": catalogSvc.CategoryWithCount{
+		ID:           cat.ID,
+		Name:         cat.Name,
+		SortOrder:    cat.SortOrder,
+		ProductCount: 0,
+	}})
 }
 
 // Update handles PUT /categories/:id.

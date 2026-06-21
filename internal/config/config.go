@@ -69,6 +69,11 @@ func Load() (*Config, error) {
 	if c.JWTSecret, err = mustEnv("JWT_SECRET"); err != nil {
 		return nil, err
 	}
+	// Fail closed on a weak signing key. HS256 secret IS the master key: a known
+	// placeholder or short value lets anyone forge admin/cross-tenant tokens.
+	if err := validateJWTSecret(c.JWTSecret); err != nil {
+		return nil, err
+	}
 
 	c.PublicBaseURL = getenv("PUBLIC_API_URL", "http://localhost:4000")
 	c.S3Bucket = os.Getenv("S3_BUCKET")
@@ -81,6 +86,24 @@ func Load() (*Config, error) {
 	c.BiteshipAPIKey = os.Getenv("BITESHIP_API_KEY")
 
 	return c, nil
+}
+
+// validateJWTSecret rejects known placeholders and short keys. 32 bytes is the
+// floor for HS256.
+func validateJWTSecret(secret string) error {
+	weak := map[string]bool{
+		"dev-access-secret-change-me": true,
+		"dev-access-secret":           true,
+		"change-me":                   true,
+		"secret":                      true,
+	}
+	if weak[secret] {
+		return fmt.Errorf("JWT_SECRET is a known placeholder; set a random 32+ byte secret (openssl rand -hex 32)")
+	}
+	if len(secret) < 32 {
+		return fmt.Errorf("JWT_SECRET too short (%d chars); use at least 32 (openssl rand -hex 32)", len(secret))
+	}
+	return nil
 }
 
 func getenv(key, fallback string) string {

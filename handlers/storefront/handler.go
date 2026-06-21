@@ -1,6 +1,7 @@
 package storefront
 
 import (
+	"errors"
 	"io"
 	"path/filepath"
 
@@ -25,6 +26,21 @@ func NewHandler(c *catalogSvc.Service, o *ordersSvc.Service, r *reorderSvc.Servi
 	return &Handler{catalog: c, orders: o, reorders: r, storage: st, shipping: sh}
 }
 
+// tenantSlug reads the per-request x-tenant-slug header (subdomain / ?tenant=
+// resolved in the web proxy). Empty means "fall back to default tenant".
+func tenantSlug(c *fiber.Ctx) string {
+	return c.Get("X-Tenant-Slug")
+}
+
+// resolveErr maps a tenant-resolution failure to a response: an unknown tenant
+// slug is a 404 store-not-found, anything else is a 500.
+func resolveErr(c *fiber.Ctx, err error) error {
+	if errors.Is(err, catalogSvc.ErrTenantNotFound) {
+		return response.Error(c, fiber.StatusNotFound, "tenant_not_found", "Toko tidak ditemukan")
+	}
+	return response.Error(c, fiber.StatusInternalServerError, "error", err.Error())
+}
+
 // ShippingRates returns courier options for the buyer's cart + destination.
 func (h *Handler) ShippingRates(c *fiber.Ctx) error {
 	var body struct {
@@ -34,9 +50,9 @@ func (h *Handler) ShippingRates(c *fiber.Ctx) error {
 	if err := c.BodyParser(&body); err != nil {
 		return response.Error(c, fiber.StatusBadRequest, "bad_request", err.Error())
 	}
-	tenantID, err := h.catalog.GetTenantID()
+	tenantID, err := h.catalog.GetTenantID(tenantSlug(c))
 	if err != nil {
-		return response.Error(c, fiber.StatusInternalServerError, "error", err.Error())
+		return resolveErr(c, err)
 	}
 	opts, err := h.shipping.Rates(tenantID, body.Items, body.Destination)
 	if err != nil {
@@ -46,31 +62,31 @@ func (h *Handler) ShippingRates(c *fiber.Ctx) error {
 }
 
 func (h *Handler) GetStore(c *fiber.Ctx) error {
-	store, err := h.catalog.GetStore()
+	store, err := h.catalog.GetStore(tenantSlug(c))
 	if err != nil {
-		return response.Error(c, fiber.StatusInternalServerError, "error", err.Error())
+		return resolveErr(c, err)
 	}
 	return response.OK(c, store)
 }
 
 func (h *Handler) ListProducts(c *fiber.Ctx) error {
-	products, err := h.catalog.StorefrontListProducts()
+	products, err := h.catalog.StorefrontListProducts(tenantSlug(c))
 	if err != nil {
-		return response.Error(c, fiber.StatusInternalServerError, "error", err.Error())
+		return resolveErr(c, err)
 	}
 	return response.OK(c, fiber.Map{"products": products})
 }
 
 func (h *Handler) ListCarousels(c *fiber.Ctx) error {
-	slides, err := h.catalog.StorefrontListCarousels()
+	slides, err := h.catalog.StorefrontListCarousels(tenantSlug(c))
 	if err != nil {
-		return response.Error(c, fiber.StatusInternalServerError, "error", err.Error())
+		return resolveErr(c, err)
 	}
 	return response.OK(c, fiber.Map{"slides": slides})
 }
 
 func (h *Handler) GetProductBySlug(c *fiber.Ctx) error {
-	detail, err := h.catalog.StorefrontGetProduct(c.Params("slug"))
+	detail, err := h.catalog.StorefrontGetProduct(tenantSlug(c), c.Params("slug"))
 	if err != nil {
 		return response.Error(c, fiber.StatusNotFound, "not_found", "product not found")
 	}
@@ -78,7 +94,7 @@ func (h *Handler) GetProductBySlug(c *fiber.Ctx) error {
 }
 
 func (h *Handler) GetProductByID(c *fiber.Ctx) error {
-	detail, err := h.catalog.StorefrontGetProductByID(c.Params("id"))
+	detail, err := h.catalog.StorefrontGetProductByID(tenantSlug(c), c.Params("id"))
 	if err != nil {
 		return response.Error(c, fiber.StatusNotFound, "not_found", "product not found")
 	}
@@ -86,7 +102,7 @@ func (h *Handler) GetProductByID(c *fiber.Ctx) error {
 }
 
 func (h *Handler) ListProductReviews(c *fiber.Ctx) error {
-	reviews, stats, err := h.catalog.StorefrontListReviews(c.Params("slug"))
+	reviews, stats, err := h.catalog.StorefrontListReviews(tenantSlug(c), c.Params("slug"))
 	if err != nil {
 		return response.Error(c, fiber.StatusNotFound, "not_found", "product not found")
 	}
@@ -122,9 +138,10 @@ func (h *Handler) Checkout(c *fiber.Ctx) error {
 		method = "manual_transfer"
 	}
 
-	tenantID, err := h.catalog.GetTenantID()
+	slug := tenantSlug(c)
+	tenantID, err := h.catalog.GetTenantID(slug)
 	if err != nil {
-		return response.Error(c, fiber.StatusInternalServerError, "error", err.Error())
+		return resolveErr(c, err)
 	}
 
 	// Anti-tamper: if the buyer chose a courier, re-compute rates server-side and
@@ -168,7 +185,7 @@ func (h *Handler) Checkout(c *fiber.Ctx) error {
 	// it must never block the checkout.
 	var reorderLinkID *string
 	if body.ReorderToken != "" {
-		if _, secret, err := h.catalog.StorefrontGetTenantForReorder(); err == nil {
+		if _, secret, err := h.catalog.StorefrontGetTenantForReorder(slug); err == nil {
 			reorderLinkID = h.reorders.AttributeLink(tenantID, secret, body.ReorderToken)
 		}
 	}
@@ -184,7 +201,7 @@ func (h *Handler) Checkout(c *fiber.Ctx) error {
 }
 
 func (h *Handler) GetOrderPayment(c *fiber.Ctx) error {
-	result, err := h.catalog.StorefrontGetOrderPayment(c.Params("id"))
+	result, err := h.catalog.StorefrontGetOrderPayment(tenantSlug(c), c.Params("id"), h.storage.SignProofURL)
 	if err != nil {
 		return response.Error(c, fiber.StatusNotFound, "not_found", "order not found")
 	}
@@ -218,9 +235,9 @@ func (h *Handler) UploadProof(c *fiber.Ctx) error {
 		return response.Error(c, fiber.StatusInternalServerError, "storage_error", err.Error())
 	}
 
-	tenantID, err := h.catalog.GetTenantID()
+	tenantID, err := h.catalog.GetTenantID(tenantSlug(c))
 	if err != nil {
-		return response.Error(c, fiber.StatusInternalServerError, "error", err.Error())
+		return resolveErr(c, err)
 	}
 	if err := h.orders.AttachProof(tenantID, orderID, url); err != nil {
 		return response.Error(c, fiber.StatusBadRequest, "proof_error", err.Error())
@@ -229,7 +246,7 @@ func (h *Handler) UploadProof(c *fiber.Ctx) error {
 }
 
 func (h *Handler) GetOrderByNumber(c *fiber.Ctx) error {
-	order, err := h.catalog.StorefrontGetOrderByNumber(c.Params("orderNumber"))
+	order, err := h.catalog.StorefrontGetOrderByNumber(tenantSlug(c), c.Params("orderNumber"))
 	if err != nil {
 		return response.Error(c, fiber.StatusNotFound, "not_found", "order not found")
 	}
@@ -237,9 +254,9 @@ func (h *Handler) GetOrderByNumber(c *fiber.Ctx) error {
 }
 
 func (h *Handler) GetReorderToken(c *fiber.Ctx) error {
-	tenantID, secret, err := h.catalog.StorefrontGetTenantForReorder()
+	tenantID, secret, err := h.catalog.StorefrontGetTenantForReorder(tenantSlug(c))
 	if err != nil {
-		return response.Error(c, fiber.StatusInternalServerError, "error", err.Error())
+		return resolveErr(c, err)
 	}
 	result := h.reorders.Resolve(tenantID, secret, c.Params("token"))
 	// FE store.resolveReorder expects the discriminated union
@@ -255,7 +272,7 @@ func (h *Handler) GetReorderToken(c *fiber.Ctx) error {
 // a human open (see reorder.MarkHumanOpen) and always returns 204; the beacon
 // ignores the body, and a bad/expired token is a silent no-op by design.
 func (h *Handler) MarkReorderOpen(c *fiber.Ctx) error {
-	tenantID, secret, err := h.catalog.StorefrontGetTenantForReorder()
+	tenantID, secret, err := h.catalog.StorefrontGetTenantForReorder(tenantSlug(c))
 	if err == nil {
 		h.reorders.MarkHumanOpen(tenantID, secret, c.Params("token"))
 	}

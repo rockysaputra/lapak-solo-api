@@ -15,6 +15,11 @@ import (
 var ErrNotFound = errors.New("not found")
 var ErrNotImplemented = errors.New("not implemented")
 
+// ErrTenantNotFound is returned when a storefront request names a tenant slug
+// (via x-tenant-slug) that does not exist. Handlers map it to HTTP 404 instead
+// of 500, and it must never silently fall back to the default tenant.
+var ErrTenantNotFound = errors.New("tenant not found")
+
 // Local structs with correct column mappings (DB columns differ from model.go)
 
 type ProductVariant struct {
@@ -43,11 +48,13 @@ type ProductImage struct {
 
 func (ProductImage) TableName() string { return "product_images" }
 
+// product_categories has NO slug column (etalase match products by name, not
+// slug). Do not add a Slug field — GORM would write it on Create/Update and the
+// INSERT fails with "column slug does not exist".
 type ProductCategory struct {
 	ID        string    `gorm:"primaryKey"`
 	TenantID  string    `gorm:"column:tenant_id"`
 	Name      string    `gorm:"column:name"`
-	Slug      string    `gorm:"column:slug"`
 	SortOrder int       `gorm:"column:sort_order"`
 	CreatedAt time.Time `gorm:"column:created_at"`
 	UpdatedAt time.Time `gorm:"column:updated_at"`
@@ -564,13 +571,64 @@ func (s *Service) ListCategories(tenantID string) ([]ProductCategory, error) {
 	return cats, err
 }
 
+// CategoryWithCount is the etalase shape the dashboard expects: each category
+// plus its product count (products are matched to an etalase by NAME, since
+// products.category stores the etalase name).
+type CategoryWithCount struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	SortOrder    int    `json:"sortOrder"`
+	ProductCount int    `json:"productCount"`
+}
+
+// ListCategoriesWithCounts returns all etalase for a tenant (each with its
+// current product count) plus the tenant's total product count. Mirrors the TS
+// listCategoriesWithCounts contract: { categories, totalProducts }.
+func (s *Service) ListCategoriesWithCounts(tenantID string) ([]CategoryWithCount, int, error) {
+	cats, err := s.ListCategories(tenantID)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Product counts grouped by category name.
+	type countRow struct {
+		Name  *string `gorm:"column:name"`
+		Count int     `gorm:"column:count"`
+	}
+	var counts []countRow
+	if err := s.db.Raw(
+		"SELECT category AS name, count(*)::int AS count FROM products WHERE tenant_id = ? GROUP BY category",
+		tenantID,
+	).Scan(&counts).Error; err != nil {
+		return nil, 0, err
+	}
+	countByName := map[string]int{}
+	total := 0
+	for _, r := range counts {
+		total += r.Count
+		if r.Name != nil {
+			countByName[*r.Name] = r.Count
+		}
+	}
+
+	out := make([]CategoryWithCount, 0, len(cats))
+	for _, c := range cats {
+		out = append(out, CategoryWithCount{
+			ID:           c.ID,
+			Name:         c.Name,
+			SortOrder:    c.SortOrder,
+			ProductCount: countByName[c.Name],
+		})
+	}
+	return out, total, nil
+}
+
 func (s *Service) CreateCategory(tenantID string, input CreateCategoryInput) (*ProductCategory, error) {
 	now := time.Now()
 	cat := ProductCategory{
 		ID:        s.newUUID(),
 		TenantID:  tenantID,
 		Name:      input.Name,
-		Slug:      slugify(input.Name),
 		SortOrder: input.SortOrder,
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -585,7 +643,6 @@ func (s *Service) UpdateCategory(tenantID, id string, input UpdateCategoryInput)
 	updates := map[string]interface{}{"updated_at": time.Now()}
 	if input.Name != nil {
 		updates["name"] = *input.Name
-		updates["slug"] = slugify(*input.Name)
 	}
 	if input.SortOrder != nil {
 		updates["sort_order"] = *input.SortOrder
@@ -623,10 +680,26 @@ func (s *Service) DeleteCategory(tenantID, id string) error {
 // STOREFRONT METHODS
 // =====================
 
-// GetTenantID resolves the storefront tenant from DEFAULT_TENANT_SLUG env or first tenant in DB.
-func (s *Service) GetTenantID() (string, error) {
-	slug := os.Getenv("DEFAULT_TENANT_SLUG")
+// GetTenantID resolves the storefront tenant. Priority:
+//  1. reqSlug — the per-request x-tenant-slug (subdomain / ?tenant= resolved in
+//     the web proxy). An unknown reqSlug is ErrTenantNotFound (→ HTTP 404); it
+//     must NOT fall back to the default, which would leak the wrong store.
+//  2. DEFAULT_TENANT_SLUG env.
+//  3. first tenant in DB (dev convenience when neither is set).
+func (s *Service) GetTenantID(reqSlug string) (string, error) {
+	reqSlug = strings.TrimSpace(reqSlug)
 	var tenant model.Tenant
+	if reqSlug != "" {
+		if err := s.db.Where("slug = ?", reqSlug).First(&tenant).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return "", ErrTenantNotFound
+			}
+			return "", err
+		}
+		return tenant.ID, nil
+	}
+
+	slug := os.Getenv("DEFAULT_TENANT_SLUG")
 	if slug != "" {
 		if err := s.db.Where("slug = ?", slug).First(&tenant).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -645,8 +718,8 @@ func (s *Service) GetTenantID() (string, error) {
 	return tenant.ID, nil
 }
 
-func (s *Service) GetStore() (*StoreInfo, error) {
-	tenantID, err := s.GetTenantID()
+func (s *Service) GetStore(slug string) (*StoreInfo, error) {
+	tenantID, err := s.GetTenantID(slug)
 	if err != nil {
 		return nil, err
 	}
@@ -696,8 +769,8 @@ func (s *Service) GetStore() (*StoreInfo, error) {
 	return &StoreInfo{Tenant: profile}, nil
 }
 
-func (s *Service) StorefrontListProducts() ([]StorefrontProduct, error) {
-	tenantID, err := s.GetTenantID()
+func (s *Service) StorefrontListProducts(slug string) ([]StorefrontProduct, error) {
+	tenantID, err := s.GetTenantID(slug)
 	if err != nil {
 		return nil, err
 	}
@@ -759,8 +832,8 @@ func (s *Service) StorefrontListProducts() ([]StorefrontProduct, error) {
 	return result, nil
 }
 
-func (s *Service) StorefrontGetProduct(slug string) (*StorefrontProductDetail, error) {
-	tenantID, err := s.GetTenantID()
+func (s *Service) StorefrontGetProduct(tenantSlug, slug string) (*StorefrontProductDetail, error) {
+	tenantID, err := s.GetTenantID(tenantSlug)
 	if err != nil {
 		return nil, err
 	}
@@ -870,8 +943,8 @@ type paymentRow struct {
 
 func (paymentRow) TableName() string { return "payments" }
 
-func (s *Service) StorefrontListCarousels() ([]Carousel, error) {
-	tenantID, err := s.GetTenantID()
+func (s *Service) StorefrontListCarousels(slug string) ([]Carousel, error) {
+	tenantID, err := s.GetTenantID(slug)
 	if err != nil {
 		return nil, err
 	}
@@ -881,8 +954,8 @@ func (s *Service) StorefrontListCarousels() ([]Carousel, error) {
 	return rows, err
 }
 
-func (s *Service) StorefrontListReviews(slug string) ([]Review, ReviewStats, error) {
-	tenantID, err := s.GetTenantID()
+func (s *Service) StorefrontListReviews(tenantSlug, slug string) ([]Review, ReviewStats, error) {
+	tenantID, err := s.GetTenantID(tenantSlug)
 	if err != nil {
 		return nil, ReviewStats{}, err
 	}
@@ -909,8 +982,8 @@ func (s *Service) StorefrontListReviews(slug string) ([]Review, ReviewStats, err
 	return reviews, stats, nil
 }
 
-func (s *Service) StorefrontGetProductByID(id string) (*StorefrontProductDetail, error) {
-	tenantID, err := s.GetTenantID()
+func (s *Service) StorefrontGetProductByID(tenantSlug, id string) (*StorefrontProductDetail, error) {
+	tenantID, err := s.GetTenantID(tenantSlug)
 	if err != nil {
 		return nil, err
 	}
@@ -925,8 +998,10 @@ func (s *Service) StorefrontGetProductByID(id string) (*StorefrontProductDetail,
 	return &StorefrontProductDetail{Product: p, Images: images, Variants: variants}, nil
 }
 
-func (s *Service) StorefrontGetOrderPayment(orderID string) (*StorefrontOrderPayment, error) {
-	tenantID, err := s.GetTenantID()
+// signProof, when non-nil, rewrites the payment proof URL into a short-lived
+// signed link (proofs are not served from the public static mount).
+func (s *Service) StorefrontGetOrderPayment(tenantSlug, orderID string, signProof func(string) string) (*StorefrontOrderPayment, error) {
+	tenantID, err := s.GetTenantID(tenantSlug)
 	if err != nil {
 		return nil, err
 	}
@@ -936,6 +1011,10 @@ func (s *Service) StorefrontGetOrderPayment(orderID string) (*StorefrontOrderPay
 	}
 	var payment paymentRow
 	s.db.Where("tenant_id = ? AND order_id = ?", tenantID, orderID).First(&payment)
+	if signProof != nil && payment.ProofURL != nil {
+		signed := signProof(*payment.ProofURL)
+		payment.ProofURL = &signed
+	}
 
 	var banks []StorefrontBank
 	s.db.Where("tenant_id = ?", tenantID).Order("is_default DESC, created_at").Find(&banks)
@@ -943,8 +1022,8 @@ func (s *Service) StorefrontGetOrderPayment(orderID string) (*StorefrontOrderPay
 	return &StorefrontOrderPayment{Order: order, Payment: payment, BankAccounts: banks}, nil
 }
 
-func (s *Service) StorefrontGetOrderByNumber(orderNumber string) (*orderRow, error) {
-	tenantID, err := s.GetTenantID()
+func (s *Service) StorefrontGetOrderByNumber(tenantSlug, orderNumber string) (*orderRow, error) {
+	tenantID, err := s.GetTenantID(tenantSlug)
 	if err != nil {
 		return nil, err
 	}
@@ -955,8 +1034,8 @@ func (s *Service) StorefrontGetOrderByNumber(orderNumber string) (*orderRow, err
 	return &order, nil
 }
 
-func (s *Service) StorefrontGetTenantForReorder() (id, secret string, err error) {
-	tenantID, err := s.GetTenantID()
+func (s *Service) StorefrontGetTenantForReorder(slug string) (id, secret string, err error) {
+	tenantID, err := s.GetTenantID(slug)
 	if err != nil {
 		return "", "", err
 	}
