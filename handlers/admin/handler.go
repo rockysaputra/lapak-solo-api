@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"gorm.io/gorm"
 	"lapak-solo/api-go/internal/auth"
 	"lapak-solo/api-go/internal/model"
+	"lapak-solo/api-go/internal/obs"
 	"lapak-solo/api-go/internal/response"
 	catalogSvc "lapak-solo/api-go/services/catalog"
 )
@@ -65,10 +67,13 @@ func clampPage(p, size, def, max int) (int, int) {
 // Stats returns platform-wide counts + realized GMV.
 func (h *Handler) Stats(c *fiber.Ctx) error {
 	db := h.svc.DB()
-	var totalTenants, activeTenants, users, products, orders, customers, gmv int64
+	var totalTenants, activeTenants, awaitingActivation, users, products, orders, customers, gmv int64
 
 	db.Raw("SELECT count(*) FROM tenants").Scan(&totalTenants)
 	db.Raw("SELECT count(*) FROM tenants WHERE status = ?", "ACTIVE").Scan(&activeTenants)
+	// Awaiting activation: self-signed-up stores still PENDING (seller may have
+	// already clicked "I paid") — the admin must confirm payment + activate.
+	db.Raw("SELECT count(*) FROM tenants WHERE status = ?", "PENDING").Scan(&awaitingActivation)
 	db.Raw("SELECT count(*) FROM users").Scan(&users)
 	db.Raw("SELECT count(*) FROM products").Scan(&products)
 	db.Raw("SELECT count(*) FROM orders").Scan(&orders)
@@ -76,13 +81,14 @@ func (h *Handler) Stats(c *fiber.Ctx) error {
 	db.Raw("SELECT coalesce(sum(total_amount),0) FROM orders WHERE status IN ?", gmvStatuses).Scan(&gmv)
 
 	return response.OK(c, fiber.Map{"stats": fiber.Map{
-		"tenants":      activeTenants, // active
-		"totalTenants": totalTenants,
-		"users":        users,
-		"products":     products,
-		"orders":       orders,
-		"customers":    customers,
-		"gmv":          gmv,
+		"tenants":            activeTenants, // active
+		"totalTenants":       totalTenants,
+		"awaitingActivation": awaitingActivation,
+		"users":              users,
+		"products":           products,
+		"orders":             orders,
+		"customers":          customers,
+		"gmv":                gmv,
 	}})
 }
 
@@ -617,4 +623,49 @@ func (h *Handler) DeleteUser(c *fiber.Ctx) error {
 		return response.Error(c, fiber.StatusInternalServerError, "db_error", err.Error())
 	}
 	return response.OK(c, fiber.Map{"ok": true})
+}
+
+// ActivateTenant flips a tenant to ACTIVE and marks its subscription PAID (due in
+// 30 days). Called by a PLATFORM_ADMIN after confirming the seller's manual
+// subscription transfer. This is the "go live" step: once ACTIVE, the tenant's
+// public storefront becomes resolvable (see catalog GetTenantID).
+func (h *Handler) ActivateTenant(c *fiber.Ctx) error {
+	id := c.Params("id")
+
+	// Onboarding guard: a store must be able to take payment (>=1 bank account)
+	// and ship (>=1 origin address) before it goes live — otherwise the
+	// storefront is active but can't actually complete an order.
+	db := h.svc.DB()
+	var bankCount, addrCount int64
+	db.Raw("SELECT count(*) FROM seller_bank_accounts WHERE tenant_id = ?", id).Scan(&bankCount)
+	db.Raw("SELECT count(*) FROM seller_shipping_addresses WHERE tenant_id = ?", id).Scan(&addrCount)
+	if bankCount == 0 || addrCount == 0 {
+		return response.Error(c, fiber.StatusBadRequest, "incomplete_setup",
+			"Toko belum lengkap: butuh minimal 1 rekening bank dan 1 alamat asal pengiriman sebelum diaktifkan")
+	}
+
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("UPDATE tenants SET status = 'ACTIVE', updated_at = now() WHERE id = ?", id).Error; err != nil {
+			return err
+		}
+		res := tx.Exec(
+			"UPDATE subscriptions SET status = 'PAID', payment_method = 'manual_transfer', due_date = now() + interval '30 days', updated_at = now() WHERE tenant_id = ?",
+			id,
+		)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return tx.Exec(
+				"INSERT INTO subscriptions (tenant_id, plan_name, cycle, amount, status, payment_method, due_date) VALUES (?, 'Pro bulanan', 'monthly', 599000, 'PAID', 'manual_transfer', now() + interval '30 days')",
+				id,
+			).Error
+		}
+		return nil
+	})
+	if err != nil {
+		return response.Error(c, fiber.StatusInternalServerError, "db_error", err.Error())
+	}
+	obs.Event("tenant_activated", map[string]any{"tenantId": id})
+	return response.OK(c, fiber.Map{"ok": true, "status": "ACTIVE"})
 }

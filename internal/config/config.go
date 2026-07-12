@@ -28,6 +28,13 @@ type Config struct {
 	XenditCallbackToken string
 	RajaOngkirAPIKey    string
 	BiteshipAPIKey      string
+	CronSecret          string
+	OrderExpiryHours    int
+	SMTPHost            string
+	SMTPPort            string
+	SMTPUser            string
+	SMTPPass            string
+	MailFrom            string
 }
 
 func Load() (*Config, error) {
@@ -84,6 +91,17 @@ func Load() (*Config, error) {
 	c.XenditCallbackToken = os.Getenv("XENDIT_CALLBACK_TOKEN")
 	c.RajaOngkirAPIKey = os.Getenv("RAJAONGKIR_API_KEY")
 	c.BiteshipAPIKey = os.Getenv("BITESHIP_API_KEY")
+	c.CronSecret = os.Getenv("CRON_SECRET")
+	expiryHours, convErr := strconv.Atoi(getenv("ORDER_EXPIRY_HOURS", "24"))
+	if convErr != nil || expiryHours < 1 {
+		expiryHours = 24
+	}
+	c.OrderExpiryHours = expiryHours
+	c.SMTPHost = os.Getenv("SMTP_HOST")
+	c.SMTPPort = getenv("SMTP_PORT", "587")
+	c.SMTPUser = os.Getenv("SMTP_USER")
+	c.SMTPPass = os.Getenv("SMTP_PASS")
+	c.MailFrom = getenv("MAIL_FROM", "Lapak Solo <no-reply@lapaksolo.id>")
 
 	return c, nil
 }

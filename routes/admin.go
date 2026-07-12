@@ -28,6 +28,7 @@ func registerAdmin(app *fiber.App, d Deps, authMW fiber.Handler) {
 	g.Get("/tenants/:id/detail", h.GetTenantDetail)
 	g.Post("/tenants/:id/reminder", h.SendReminder)
 	g.Patch("/tenants/:id/status", h.SetTenantStatus)
+	g.Post("/tenants/:id/activate", h.ActivateTenant)
 	g.Patch("/tenants/:id", h.UpdateTenant)
 	g.Delete("/tenants/:id", h.DeleteTenant)
 

@@ -10,6 +10,7 @@ import (
 
 	"gorm.io/gorm"
 	"lapak-solo/api-go/internal/model"
+	"lapak-solo/api-go/internal/obs"
 )
 
 // OrderStatus type alias for string constants.
@@ -213,8 +214,58 @@ func (s *Service) Transition(tenantID, id string, to OrderStatus, extra map[stri
 		updates[k] = v
 	}
 
+	// Cancelling / expiring an order returns any tracked stock it reserved.
+	if to == StatusCancelled || to == StatusExpired {
+		return s.db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Table("orders").Where("id = ? AND tenant_id = ?", id, tenantID).Updates(updates).Error; err != nil {
+				return fmt.Errorf("update order status: %w", err)
+			}
+			return restoreStock(tx, tenantID, id)
+		})
+	}
+
 	if err := s.db.Table("orders").Where("id = ? AND tenant_id = ?", id, tenantID).Updates(updates).Error; err != nil {
 		return fmt.Errorf("update order status: %w", err)
+	}
+	return nil
+}
+
+// restoreStock returns reserved inventory for a cancelled/expired order's items,
+// but only for products that track stock (untracked products never decremented).
+// Runs inside the caller's transaction.
+func restoreStock(tx *gorm.DB, tenantID, orderID string) error {
+	type it struct {
+		ProductID *string `gorm:"column:product_id"`
+		VariantID *string `gorm:"column:variant_id"`
+		Quantity  int     `gorm:"column:quantity"`
+	}
+	var items []it
+	if err := tx.Raw(
+		`SELECT product_id, variant_id, quantity FROM order_items WHERE order_id = ? AND tenant_id = ?`,
+		orderID, tenantID,
+	).Scan(&items).Error; err != nil {
+		return err
+	}
+	for _, i := range items {
+		if i.ProductID == nil || *i.ProductID == "" {
+			continue
+		}
+		var track bool
+		tx.Raw("SELECT track_stock FROM products WHERE id = ? AND tenant_id = ?", *i.ProductID, tenantID).Scan(&track)
+		if !track {
+			continue
+		}
+		if i.VariantID != nil && *i.VariantID != "" {
+			if err := tx.Exec(`UPDATE product_variants SET stock = stock + ?, updated_at = now() WHERE id = ? AND tenant_id = ?`,
+				i.Quantity, *i.VariantID, tenantID).Error; err != nil {
+				return err
+			}
+		} else {
+			if err := tx.Exec(`UPDATE products SET stock = stock + ?, updated_at = now() WHERE id = ? AND tenant_id = ?`,
+				i.Quantity, *i.ProductID, tenantID).Error; err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -244,11 +295,12 @@ type CheckoutResult struct {
 }
 
 type checkoutProduct struct {
-	ID     string `gorm:"column:id"`
-	Name   string `gorm:"column:name"`
-	Price  int64  `gorm:"column:price"`
-	Status string `gorm:"column:status"`
-	Stock  int    `gorm:"column:stock"`
+	ID         string `gorm:"column:id"`
+	Name       string `gorm:"column:name"`
+	Price      int64  `gorm:"column:price"`
+	Status     string `gorm:"column:status"`
+	Stock      int    `gorm:"column:stock"`
+	TrackStock bool   `gorm:"column:track_stock"`
 }
 
 type checkoutVariant struct {
@@ -313,7 +365,7 @@ func (s *Service) Checkout(tenantID string, cart []CartLine, buyer BuyerInfo, sh
 	}
 	var liveProducts []checkoutProduct
 	s.db.Table("products").
-		Select("id, name, price, status, stock").
+		Select("id, name, price, status, stock, track_stock").
 		Where("tenant_id = ? AND id IN ?", tenantID, ids).
 		Find(&liveProducts)
 	byID := make(map[string]checkoutProduct, len(liveProducts))
@@ -466,6 +518,27 @@ func (s *Service) Checkout(tenantID string, cart []CartLine, buyer BuyerInfo, sh
 				l.UnitPrice, l.Quantity, l.TotalPrice).Error; err != nil {
 				return fmt.Errorf("insert order_item: %w", err)
 			}
+
+			// Inventory: only products that opt into tracking are enforced +
+			// decremented. Guarded atomic UPDATE — RowsAffected==0 means the
+			// requested qty exceeds available stock → reject (rollback) → no
+			// oversell. Untracked products (default) are unlimited, unchanged.
+			if byID[l.ProductID].TrackStock {
+				var res *gorm.DB
+				if l.VariantID != nil {
+					res = tx.Exec(`UPDATE product_variants SET stock = stock - ?, updated_at = now()
+						WHERE id = ? AND tenant_id = ? AND stock >= ?`, l.Quantity, *l.VariantID, tenantID, l.Quantity)
+				} else {
+					res = tx.Exec(`UPDATE products SET stock = stock - ?, updated_at = now()
+						WHERE id = ? AND tenant_id = ? AND stock >= ?`, l.Quantity, l.ProductID, tenantID, l.Quantity)
+				}
+				if res.Error != nil {
+					return fmt.Errorf("decrement stock: %w", res.Error)
+				}
+				if res.RowsAffected == 0 {
+					return fmt.Errorf("stok %s tidak cukup", l.ProductName)
+				}
+			}
 		}
 		return nil
 	})
@@ -503,6 +576,10 @@ func (s *Service) Checkout(tenantID string, cart []CartLine, buyer BuyerInfo, sh
 		}
 	}
 
+	obs.Event("order_created", map[string]any{
+		"tenantId": tenantID, "orderId": created.ID, "orderNumber": created.OrderNumber,
+		"total": total, "method": paymentMethod,
+	})
 	return &CheckoutResult{
 		OrderID:     created.ID,
 		OrderNumber: created.OrderNumber,
@@ -543,7 +620,7 @@ func (s *Service) ApprovePayment(tenantID, orderID, approverID string) error {
 		return errors.New("pesanan tidak bisa dikonfirmasi dari status ini")
 	}
 	now := time.Now().UTC()
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec(`UPDATE orders SET status = 'PAID', updated_at = ? WHERE id = ? AND tenant_id = ?`,
 			now, orderID, tenantID).Error; err != nil {
 			return err
@@ -561,6 +638,10 @@ func (s *Service) ApprovePayment(tenantID, orderID, approverID string) error {
 		}
 		return nil
 	})
+	if err == nil {
+		obs.Event("payment_approved", map[string]any{"tenantId": tenantID, "orderId": orderID, "amount": order.TotalAmount})
+	}
+	return err
 }
 
 // RejectPayment sends the order back to PENDING_PAYMENT with a reason.
@@ -574,4 +655,43 @@ func (s *Service) RejectPayment(tenantID, orderID, reason string) error {
 		return tx.Exec(`UPDATE payments SET status = 'FAILED', rejected_reason = ?, updated_at = ?
 			WHERE order_id = ? AND tenant_id = ?`, reason, now, orderID, tenantID).Error
 	})
+}
+
+// ExpireStale marks PENDING_PAYMENT orders older than olderThanHours as EXPIRED
+// (and their payment), restoring any tracked stock they reserved. Returns the
+// count expired. Called by the cron sweep. Cross-tenant by design.
+func (s *Service) ExpireStale(olderThanHours int) (int, error) {
+	if olderThanHours < 1 {
+		olderThanHours = 24
+	}
+	var rows []struct {
+		ID       string `gorm:"column:id"`
+		TenantID string `gorm:"column:tenant_id"`
+	}
+	if err := s.db.Raw(
+		`SELECT id, tenant_id FROM orders
+		 WHERE status = 'PENDING_PAYMENT' AND created_at < now() - make_interval(hours => ?)`,
+		olderThanHours,
+	).Scan(&rows).Error; err != nil {
+		return 0, err
+	}
+	count := 0
+	now := time.Now().UTC()
+	for _, r := range rows {
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec(`UPDATE orders SET status='EXPIRED', updated_at=? WHERE id=? AND tenant_id=? AND status='PENDING_PAYMENT'`,
+				now, r.ID, r.TenantID).Error; err != nil {
+				return err
+			}
+			if err := tx.Exec(`UPDATE payments SET status='EXPIRED', updated_at=? WHERE order_id=? AND tenant_id=?`,
+				now, r.ID, r.TenantID).Error; err != nil {
+				return err
+			}
+			return restoreStock(tx, r.TenantID, r.ID)
+		})
+		if err == nil {
+			count++
+		}
+	}
+	return count, nil
 }

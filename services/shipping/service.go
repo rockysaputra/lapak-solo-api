@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"time"
 
@@ -67,9 +68,10 @@ func NewService(db *gorm.DB, cfg *config.Config) *Service {
 	return &Service{db: db, cfg: cfg}
 }
 
-// providers returns the enabled rate sources. Real providers require their API
-// key; with none configured we fall back to the mock so checkout still works.
-func (s *Service) providers() []Provider {
+// realProviders returns the configured LIVE carriers (each requires its API
+// key). The mock is intentionally NOT here — it is opt-in per deployment via
+// SHIPPING_MOCK, so production never serves a made-up rate a seller can't honor.
+func (s *Service) realProviders() []Provider {
 	var ps []Provider
 	if s.cfg.BiteshipAPIKey != "" {
 		ps = append(ps, &BiteshipProvider{apiKey: s.cfg.BiteshipAPIKey})
@@ -77,10 +79,41 @@ func (s *Service) providers() []Provider {
 	if s.cfg.RajaOngkirAPIKey != "" {
 		ps = append(ps, &RajaOngkirProvider{apiKey: s.cfg.RajaOngkirAPIKey})
 	}
-	if len(ps) == 0 {
-		ps = append(ps, MockProvider{})
-	}
 	return ps
+}
+
+// flatOption returns the seller's own flat shipping cost as a single quote. It is
+// the SAFE fallback when no live carrier is configured: the seller sets this
+// price, so they cannot lose money on shipping (spec §12). Empty when the seller
+// has not set a flat cost (0) — the storefront then treats shipping as unset.
+func (s *Service) flatOption(tenantID string) []CourierOption {
+	var flat int64
+	s.db.Raw("SELECT flat_shipping_cost FROM tenants WHERE id = ? LIMIT 1", tenantID).Scan(&flat)
+	if flat <= 0 {
+		return []CourierOption{}
+	}
+	return []CourierOption{{
+		Provider:    "flat",
+		CourierName:  "Ongkir toko",
+		CourierCode:  "flat",
+		ServiceName:  "Ongkir tetap",
+		ServiceCode:  "flat",
+		Cost:         flat,
+		ETD:          "-",
+	}}
+}
+
+// runProviders queries each provider; a single failure never kills the quote.
+func runProviders(ps []Provider, req RateRequest) []CourierOption {
+	out := []CourierOption{}
+	for _, p := range ps {
+		opts, err := p.Rates(req)
+		if err != nil {
+			continue
+		}
+		out = append(out, opts...)
+	}
+	return out
 }
 
 type originRow struct {
@@ -164,13 +197,16 @@ func (s *Service) Rates(tenantID string, items []CartItem, dest Destination) ([]
 		WeightGram:   s.totalWeight(tenantID, items),
 	}
 
-	out := []CourierOption{}
-	for _, p := range s.providers() {
-		opts, err := p.Rates(req)
-		if err != nil {
-			continue // one provider failing must not kill the quote
+	out := runProviders(s.realProviders(), req)
+	if len(out) == 0 {
+		// No live carrier produced a quote. Never fall back to fake courier rates
+		// in production — a seller would ship at a loss (spec §12). Use the
+		// seller's flat cost; the demo/mock rates are dev-only (SHIPPING_MOCK=1).
+		if os.Getenv("SHIPPING_MOCK") == "1" {
+			out = runProviders([]Provider{MockProvider{}}, req)
+		} else {
+			out = s.flatOption(tenantID)
 		}
-		out = append(out, opts...)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Cost < out[j].Cost })
 	return out, nil

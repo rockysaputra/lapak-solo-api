@@ -22,6 +22,11 @@ func registerAuth(app *fiber.App, d Deps) {
 
 	g := app.Group("/auth")
 	g.Post("/login", authLimit, h.Login)
+	g.Post("/register", authLimit, h.Register)
+	g.Post("/forgot", authLimit, h.Forgot)
+	g.Post("/reset", authLimit, h.Reset)
+	g.Post("/verify", authLimit, h.Verify)
+	g.Post("/resend-verification", authMW, h.ResendVerification)
 	g.Post("/refresh", authLimit, h.Refresh)
 	g.Post("/logout", h.Logout)
 	g.Get("/me", authMW, h.Me)

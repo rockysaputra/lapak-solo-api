@@ -72,6 +72,7 @@ type ProductRow struct {
 	Price       int64     `gorm:"column:price"       json:"price"`
 	WeightGram  int       `gorm:"column:weight_gram" json:"weightGram"`
 	Stock       int       `gorm:"column:stock"       json:"stock"`
+	TrackStock  bool      `gorm:"column:track_stock" json:"trackStock"`
 	Status      string    `gorm:"column:status"      json:"status"`
 	Category    *string   `gorm:"column:category"    json:"category"`
 	Tag         *string   `gorm:"column:tag"         json:"tag"`
@@ -108,6 +109,7 @@ type CreateProductInput struct {
 	Price       int64   `json:"price"`
 	WeightGram  int     `json:"weightGram"`
 	Stock       int     `json:"stock"`
+	TrackStock  bool    `json:"trackStock"`
 	Status      string  `json:"status"`
 	Category    *string `json:"category"`
 	Tag         *string `json:"tag"`
@@ -120,6 +122,7 @@ type UpdateProductInput struct {
 	Price       *int64  `json:"price"`
 	WeightGram  *int    `json:"weightGram"`
 	Stock       *int    `json:"stock"`
+	TrackStock  *bool   `json:"trackStock"`
 	Status      *string `json:"status"`
 	Category    *string `json:"category"`
 	Tag         *string `json:"tag"`
@@ -375,6 +378,7 @@ func (s *Service) CreateProduct(tenantID string, input CreateProductInput) (*Pro
 		Price:       input.Price,
 		WeightGram:  input.WeightGram,
 		Stock:       input.Stock,
+		TrackStock:  input.TrackStock,
 		Status:      status,
 		Category:    input.Category,
 		Tag:         input.Tag,
@@ -410,6 +414,9 @@ func (s *Service) UpdateProduct(tenantID, id string, input UpdateProductInput) (
 	}
 	if input.Stock != nil {
 		updates["stock"] = *input.Stock
+	}
+	if input.TrackStock != nil {
+		updates["track_stock"] = *input.TrackStock
 	}
 	if input.Status != nil {
 		updates["status"] = *input.Status
@@ -690,7 +697,10 @@ func (s *Service) GetTenantID(reqSlug string) (string, error) {
 	reqSlug = strings.TrimSpace(reqSlug)
 	var tenant model.Tenant
 	if reqSlug != "" {
-		if err := s.db.Where("slug = ?", reqSlug).First(&tenant).Error; err != nil {
+		// Only ACTIVE tenants are publicly resolvable. A PENDING/SUSPENDED store
+		// is invisible to the storefront (browse, checkout, shipping, tracking)
+		// until an admin activates it — this is the "pay to go live" gate.
+		if err := s.db.Where("slug = ? AND status = ?", reqSlug, "ACTIVE").First(&tenant).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return "", ErrTenantNotFound
 			}

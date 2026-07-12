@@ -19,6 +19,7 @@ func Register(app *fiber.App, d Deps) {
 	registerAuth(app, d)
 	registerStorefront(app, d)
 	registerWebhooks(app, d)
+	registerCron(app, d)
 	registerProducts(app, d, authMW)
 	registerCategories(app, d, authMW)
 	registerOrders(app, d, authMW)

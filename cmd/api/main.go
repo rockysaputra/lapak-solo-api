@@ -17,6 +17,7 @@ import (
 	"lapak-solo/api-go/internal/db"
 	"lapak-solo/api-go/internal/signurl"
 	"lapak-solo/api-go/routes"
+	storageSvc "lapak-solo/api-go/services/storage"
 )
 
 func main() {
@@ -49,6 +50,7 @@ func main() {
 	// static mount below — this guarded route intercepts /uploads/proofs/* first
 	// and requires a valid short-lived signature (see internal/signurl). Bare or
 	// expired links get 403. Registered before app.Static so it wins the match.
+	store := storageSvc.NewService(cfg)
 	app.Get("/uploads/proofs/:file", func(c *fiber.Ctx) error {
 		file := c.Params("file")
 		if strings.Contains(file, "..") || strings.ContainsAny(file, "/\\") {
@@ -56,6 +58,14 @@ func main() {
 		}
 		if !signurl.Verify(cfg.JWTSecret, file, c.Query("exp"), c.Query("sig")) {
 			return fiber.NewError(fiber.StatusForbidden, "invalid or expired link")
+		}
+		// S3-backed: hand off to a short-lived presigned GET. Local: SendFile.
+		if store.S3Enabled() {
+			signed, err := store.PresignProof(file)
+			if err != nil {
+				return fiber.NewError(fiber.StatusInternalServerError, "storage error")
+			}
+			return c.Redirect(signed, fiber.StatusFound)
 		}
 		return c.SendFile(filepath.Join(cfg.UploadDir, "proofs", file))
 	})

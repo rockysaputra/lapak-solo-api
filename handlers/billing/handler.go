@@ -44,8 +44,32 @@ func (h *Handler) Get(c *fiber.Ctx) error {
 	return response.OK(c, sub)
 }
 
+// Subscribe records the seller's manual subscription payment (beta model: no
+// payment gateway). The seller transfers the fee to the platform bank account
+// out-of-band, then calls this to mark the subscription WAITING_CONFIRM. A
+// PLATFORM_ADMIN then activates the tenant (admin ActivateTenant) after
+// confirming the transfer, which flips the store live.
 func (h *Handler) Subscribe(c *fiber.Ctx) error {
-	return response.Error(c, fiber.StatusNotImplemented, "not_implemented", "subscribe requires payment integration — not yet available")
+	user := c.Locals("user").(*model.SessionUser)
+	tenantID := user.TenantID
+
+	res := h.svc.DB().Exec(
+		"UPDATE subscriptions SET status = 'WAITING_CONFIRM', payment_method = 'manual_transfer', updated_at = now() WHERE tenant_id = ?",
+		tenantID,
+	)
+	if res.Error != nil {
+		return response.Error(c, fiber.StatusInternalServerError, "db_error", res.Error.Error())
+	}
+	// Older tenants (created before self-serve) may have no subscription row yet.
+	if res.RowsAffected == 0 {
+		if err := h.svc.DB().Exec(
+			"INSERT INTO subscriptions (tenant_id, plan_name, cycle, amount, status, payment_method) VALUES (?, 'Pro bulanan', 'monthly', 599000, 'WAITING_CONFIRM', 'manual_transfer')",
+			tenantID,
+		).Error; err != nil {
+			return response.Error(c, fiber.StatusInternalServerError, "db_error", err.Error())
+		}
+	}
+	return response.OK(c, fiber.Map{"ok": true, "status": "WAITING_CONFIRM"})
 }
 
 // ── Platform billing (admin) — ported from TS lib/billing.ts ────────────────
